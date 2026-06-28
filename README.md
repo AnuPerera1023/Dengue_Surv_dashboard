@@ -1,7 +1,7 @@
 # 🦟 Sri Lanka Dengue Surveillance Dashboard
 
 An interactive epidemiological surveillance dashboard built with **Quarto**, **R**, and **Plotly** that visualises weekly dengue fever case data across all 25 districts of Sri Lanka. The dashboard covers national trends, seasonal patterns, district-level burden, anomaly detection, Rt estimation, and a 52-week ARIMA forecast.
-
+link : https://dengue-surveillance.netlify.app/
 ---
 
 ## 📸 Dashboard Tabs
