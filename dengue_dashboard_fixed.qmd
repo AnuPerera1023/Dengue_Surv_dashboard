@@ -1,0 +1,929 @@
+---
+title: "🦟 Sri Lanka Dengue Surveillance"
+format:
+  dashboard:
+    theme:
+      - cosmo
+      - custom_fixed.scss
+    nav-buttons: []
+    scrolling: true
+    orientation: columns
+logo: ""
+---
+
+```{r global-setup, include=FALSE}
+suppressPackageStartupMessages({
+  library(denguedatahub)
+  library(tidyverse)
+  library(lubridate)
+  library(timetk)
+  library(anomalize)
+  library(tsibble)
+  library(plotly)
+  library(DT)
+  library(scales)
+  library(forecast)
+  library(EpiEstim)
+  library(leaflet)
+  library(sf)
+  library(geojsonio)
+  library(htmlwidgets)
+  library(htmltools)
+  library(zoo)
+  options(DT.extensions = c("Buttons", "Scroller"))
+})
+
+data(srilanka_weekly_data)
+
+all_data <- srilanka_weekly_data |>
+  mutate(start.date = mdy(start.date))
+
+natl_weekly <- all_data |>
+  group_by(start.date) |>
+  summarise(cases = sum(cases, na.rm = TRUE), .groups = "drop") |>
+  arrange(start.date)
+
+colombo <- all_data |>
+  filter(district == "Colombo") |>
+  arrange(start.date)
+
+natl_annual <- natl_weekly |>
+  mutate(year = year(start.date)) |>
+  group_by(year) |>
+  summarise(cases = sum(cases, na.rm = TRUE), .groups = "drop")
+
+ann_dist <- all_data |>
+  mutate(year = year(start.date)) |>
+  group_by(district, year) |>
+  summarise(cases = sum(cases, na.rm = TRUE), .groups = "drop")
+
+total_dist <- ann_dist |>
+  group_by(district) |>
+  summarise(total = sum(cases), .groups = "drop") |>
+  arrange(desc(total))
+
+top8  <- total_dist$district[1:8]
+top14 <- total_dist$district[1:14]
+
+colombo_monthly <- colombo |>
+  mutate(month   = month(start.date, label = TRUE),
+         month_n = month(start.date)) |>
+  group_by(month, month_n, year = year(start.date)) |>
+  summarise(cases = sum(cases), .groups = "drop")
+
+colombo_ts_obj  <- ts(colombo$cases, frequency = 52)
+colombo_stl_raw <- stl(colombo_ts_obj, s.window = "periodic", robust = TRUE)
+colombo_stl_df  <- tibble(
+  date      = colombo$start.date,
+  Observed  = colombo$cases,
+  Trend     = as.numeric(colombo_stl_raw$time.series[, "trend"]),
+  Seasonal  = as.numeric(colombo_stl_raw$time.series[, "seasonal"]),
+  Remainder = as.numeric(colombo_stl_raw$time.series[, "remainder"])
+)
+
+yoy <- natl_annual |>
+  arrange(year) |>
+  mutate(prev       = lag(cases),
+         pct_change = round(100 * (cases - prev) / prev, 1)) |>
+  filter(!is.na(pct_change))
+
+# 4-week moving average
+natl_weekly <- natl_weekly |>
+  mutate(ma4 = zoo::rollmean(cases, k = 4, fill = NA, align = "right"))
+
+# Anomaly detection
+anomaly_df <- natl_weekly |>
+  select(date = start.date, value = cases) |>
+  as_tibble() |>
+  time_decompose(value, method = "stl", frequency = "auto", trend = "auto") |>
+  anomalize(remainder, method = "iqr") |>
+  time_recompose()
+
+# Epidemic curve
+epi_curve <- natl_weekly |>
+  mutate(epi_week = week(start.date),
+         yr       = factor(year(start.date))) |>
+  group_by(yr, epi_week) |>
+  summarise(cases = sum(cases), .groups = "drop")
+
+# Rt estimation
+si_mean <- 15 / 7
+si_sd   <- 9  / 7
+rt_result <- tryCatch({
+  res <- estimate_R(
+    incid  = natl_weekly$cases,
+    method = "parametric_si",
+    config = make_config(list(mean_si = si_mean, std_si = si_sd))
+  )
+  tibble(
+    date  = natl_weekly$start.date[res$R$t_end],
+    Rt    = res$R$`Mean(R)`,
+    Rt_lo = res$R$`Quantile.0.025(R)`,
+    Rt_hi = res$R$`Quantile.0.975(R)`
+  )
+}, error = function(e) NULL)
+
+# ARIMA forecast
+ts_natl <- ts(natl_weekly$cases, frequency = 52,
+              start = c(year(min(natl_weekly$start.date)),
+                        week(min(natl_weekly$start.date))))
+arima_fit <- auto.arima(ts_natl, seasonal = TRUE, stepwise = TRUE,
+                         approximation = TRUE)
+fc       <- forecast(arima_fit, h = 52, level = c(80, 95))
+fc_dates <- seq(max(natl_weekly$start.date) + 7, by = "week", length.out = 52)
+fc_df <- tibble(
+  date = fc_dates,
+  mean = as.numeric(fc$mean),
+  lo80 = as.numeric(fc$lower[, 1]),
+  hi80 = as.numeric(fc$upper[, 1]),
+  lo95 = as.numeric(fc$lower[, 2]),
+  hi95 = as.numeric(fc$upper[, 2])
+)
+
+# ACF
+acf_obj <- acf(natl_weekly$cases, lag.max = 104, plot = FALSE)
+acf_df  <- tibble(lag = acf_obj$lag[,1,1], acf = acf_obj$acf[,1,1])
+ci_acf  <- qnorm(0.975) / sqrt(length(natl_weekly$cases))
+
+# District summary stats
+dist_summary <- all_data |>
+  group_by(district) |>
+  summarise(
+    mean_weekly   = round(mean(cases, na.rm = TRUE), 1),
+    median_weekly = round(median(cases, na.rm = TRUE), 1),
+    peak_cases    = max(cases, na.rm = TRUE),
+    peak_week     = start.date[which.max(cases)],
+    total         = sum(cases, na.rm = TRUE),
+    .groups       = "drop"
+  ) |>
+  arrange(desc(total))
+
+# District coordinates
+district_coords <- tribble(
+  ~district,       ~lat,    ~lon,
+  "Colombo",       6.927,   79.862,
+  "Gampaha",       7.091,   80.012,
+  "Kalutara",      6.584,   80.158,
+  "Kandy",         7.294,   80.636,
+  "Matale",        7.470,   80.623,
+  "Nuwara Eliya",  6.950,   80.789,
+  "Galle",         6.053,   80.220,
+  "Matara",        5.948,   80.536,
+  "Hambantota",    6.124,   81.116,
+  "Jaffna",        9.661,   80.025,
+  "Kilinochchi",   9.394,   80.403,
+  "Mannar",        8.977,   79.904,
+  "Vavuniya",      8.751,   80.497,
+  "Mullaitivu",    9.268,   80.815,
+  "Batticaloa",    7.717,   81.700,
+  "Ampara",        7.300,   81.672,
+  "Trincomalee",   8.577,   81.233,
+  "Kurunegala",    7.487,   80.362,
+  "Puttalam",      8.036,   79.844,
+  "Anuradhapura",  8.312,   80.405,
+  "Polonnaruwa",   7.940,   81.002,
+  "Badulla",       6.993,   81.055,
+  "Moneragala",    6.873,   81.350,
+  "Ratnapura",     6.683,   80.399,
+  "Kegalle",       7.252,   80.346
+)
+
+leaf_data <- ann_dist |>
+  left_join(district_coords, by = "district") |>
+  filter(!is.na(lat))
+
+# Colour palette
+pal_main  <- "#C0392B"
+pal_dark  <- "#17202A"
+pal_mid   <- "#2E86C1"
+pal_warm  <- "#E67E22"
+pal_green <- "#1ABC9C"
+pal_bg    <- "white"          # ← was "rgba(0,0,0,0)" – caused invisible plots
+```
+
+# 📊 Overview
+
+## Column {width=22%}
+
+```{r kpi-total}
+#| content: valuebox
+#| title: "Total Cases (All Years)"
+list(icon="bug-fill", color="#c0392b",
+     value=format(sum(all_data$cases, na.rm=TRUE), big.mark=","))
+```
+
+```{r kpi-peak}
+#| content: valuebox
+#| title: "Peak Year"
+pk <- natl_annual |> slice_max(cases, n = 1)
+list(icon="graph-up-arrow", color="#e67e22",
+     value=paste0(pk$year, ": ", format(pk$cases, big.mark=",")))
+```
+
+```{r kpi-districts}
+#| content: valuebox
+#| title: "Districts Monitored"
+list(icon="geo-alt-fill", color="#2e86c1",
+     value=n_distinct(all_data$district))
+```
+
+```{r kpi-years}
+#| content: valuebox
+#| title: "Years of Surveillance"
+list(icon="calendar3", color="#1abc9c",
+     value=paste0(min(year(all_data$start.date)), " – ",
+                  max(year(all_data$start.date))))
+```
+
+```{r kpi-anomalies}
+#| content: valuebox
+#| title: "Outbreak Weeks Detected"
+n_anom <- sum(anomaly_df$anomaly == "Yes", na.rm = TRUE)
+list(icon="exclamation-triangle-fill", color="#8e44ad", value=n_anom)
+```
+
+## Column {width=78%}
+
+### Row {height=52%}
+
+#### Column {width=60%}
+
+```{r weekly-ts}
+#| title: "Weekly National Dengue Cases (Anomalies & 4-Week MA)"
+#| padding: 4px
+anom_pts <- anomaly_df |> filter(anomaly == "Yes")
+
+plot_ly() |>
+  add_ribbons(data = anomaly_df,
+              x = ~date, ymin = ~recomposed_l1, ymax = ~recomposed_l2,
+              fillcolor = "rgba(142,68,173,0.10)",
+              line = list(color = "transparent"), name = "Expected band") |>
+  add_trace(data = natl_weekly,
+            x = ~start.date, y = ~cases,
+            type = "scatter", mode = "lines",
+            line = list(color = pal_main, width = 1),
+            fill = "tozeroy", fillcolor = "rgba(192,57,43,0.07)",
+            name = "Observed",
+            hovertemplate = "<b>%{x|%d %b %Y}</b><br>Cases: %{y:,}<extra></extra>") |>
+  add_trace(data = natl_weekly,
+            x = ~start.date, y = ~ma4,
+            type = "scatter", mode = "lines",
+            line = list(color = pal_warm, width = 2),
+            name = "4-Wk MA",
+            hovertemplate = "<b>%{x|%d %b %Y}</b><br>MA4: %{y:,.0f}<extra></extra>") |>
+  add_trace(data = anom_pts,
+            x = ~date, y = ~observed,
+            type = "scatter", mode = "markers",
+            marker = list(color = "#8E44AD", size = 6, symbol = "triangle-up"),
+            name = "Anomaly",
+            hovertemplate = "<b>%{x|%d %b %Y}</b><br>⚠ Outbreak: %{y:,}<extra></extra>") |>
+  layout(
+    xaxis = list(title = "", gridcolor = "#eee"),
+    yaxis = list(title = "Weekly Cases", gridcolor = "#eee", tickformat = ","),
+    hovermode = "x unified",
+    legend = list(orientation = "h", y = -0.15),
+    paper_bgcolor = pal_bg, plot_bgcolor = pal_bg,
+    margin = list(t = 10, b = 60, l = 60, r = 10)
+  )
+```
+
+#### Column {width=40%}
+
+```{r annual-bar}
+#| title: "Annual Case Totals"
+#| padding: 4px
+
+# FIX: colorscale on bars is ignored by plotly unless paired with cauto/cmin/cmax.
+# Solution: pre-compute one explicit hex colour per bar with colorRampPalette().
+bar_cols <- colorRampPalette(c("#FADBD8", "#E74C3C", "#641E16"))(nrow(natl_annual))
+
+natl_annual |>
+  arrange(year) |>
+  plot_ly(
+    x    = ~factor(year),   # factor → category axis, guarantees every year shows
+    y    = ~cases,
+    type = "bar",
+    marker = list(color = bar_cols),
+    hovertemplate = "<b>%{x}</b><br>%{y:,} cases<extra></extra>"
+  ) |>
+  layout(
+    xaxis  = list(title = "", tickangle = -45, gridcolor = "#eee"),
+    yaxis  = list(title = "Cases", gridcolor = "#eee", tickformat = ","),
+    paper_bgcolor = pal_bg, plot_bgcolor = pal_bg,
+    margin = list(t = 10, b = 70, l = 65, r = 10)
+  ) |>
+  config(displayModeBar = FALSE)
+```
+
+### Row {height=48%}
+
+#### Column {width=45%}
+
+```{r top-districts-bar}
+#| title: "Top 10 Districts by Total Cases"
+#| padding: 4px
+total_dist |> slice_max(total, n = 10) |> arrange(total) |>
+  plot_ly(x = ~total, y = ~reorder(district, total),
+          type = "bar", orientation = "h",
+          marker = list(color = pal_mid),
+          hovertemplate = "<b>%{y}</b><br>%{x:,}<extra></extra>") |>
+  layout(
+    xaxis = list(title = "Total Cases", gridcolor = "#eee", tickformat = ","),
+    yaxis = list(title = ""),
+    paper_bgcolor = pal_bg, plot_bgcolor = pal_bg,
+    margin = list(t = 10, b = 40, l = 110, r = 10)
+  )
+```
+
+#### Column {width=55%}
+
+```{r seasonal-heatmap}
+#| title: "Seasonal Heatmap – Cases by Week × Year (National)"
+#| padding: 4px
+heat_df <- natl_weekly |>
+  mutate(yr = year(start.date), wk = week(start.date)) |>
+  group_by(yr, wk) |>
+  summarise(cases = sum(cases), .groups = "drop")
+
+heat_mat <- heat_df |>
+  pivot_wider(names_from = yr, values_from = cases, values_fill = 0)
+
+# FIX: select year columns by name, not by position, to avoid dropping data
+yr_cols_heat  <- sort(setdiff(names(heat_mat), "wk"))
+mat_vals      <- as.matrix(heat_mat[, yr_cols_heat])
+rownames(mat_vals) <- heat_mat$wk
+
+plot_ly(
+  x = yr_cols_heat, y = rownames(mat_vals), z = mat_vals,
+  type       = "heatmap",
+  colorscale = list(c(0,"#FEF9E7"), c(0.3,"#F9E79F"),
+                    c(0.6,"#E74C3C"), c(1,"#641E16")),
+  hovertemplate = "<b>Year %{x}, Week %{y}</b><br>Cases: %{z:,}<extra></extra>",
+  colorbar   = list(title = "Cases", len = 0.8)
+) |>
+  layout(
+    xaxis = list(title = "Year", tickangle = -45, type = "category"),
+    yaxis = list(title = "Epi. Week", autorange = "reversed"),
+    paper_bgcolor = pal_bg, plot_bgcolor = pal_bg,
+    margin = list(t = 10, b = 50, l = 50, r = 60)
+  )
+```
+
+# 📅 Seasonality & Trends
+
+## Column {width=50%}
+
+### Row {height=33%}
+
+```{r epidemic-curve}
+#| title: "Epidemic Curves – Cases by Epi-Week Overlaid Across Years"
+#| padding: 4px
+years_list <- sort(unique(as.character(epi_curve$yr)))
+n_yrs      <- length(years_list)
+yr_cols    <- colorRampPalette(c("#FADBD8","#C0392B","#641E16"))(n_yrs)
+names(yr_cols) <- years_list
+
+fig_ec <- plot_ly()
+for (i in seq_along(years_list)) {
+  yr_data <- filter(epi_curve, yr == years_list[i])
+  fig_ec  <- fig_ec |>
+    add_trace(data = yr_data,
+              x = ~epi_week, y = ~cases,
+              type = "scatter", mode = "lines",
+              line = list(color = yr_cols[i], width = 1.4),
+              name = years_list[i],
+              hovertemplate = paste0("<b>", years_list[i],
+                                     "</b> – Wk %{x}<br>%{y:,}<extra></extra>"))
+}
+fig_ec |>
+  layout(
+    xaxis     = list(title = "Epidemiological Week", dtick = 4, gridcolor = "#eee"),
+    yaxis     = list(title = "Cases", gridcolor = "#eee", tickformat = ","),
+    legend    = list(orientation = "h", y = -0.20, font = list(size = 9)),
+    hovermode = "x unified",
+    paper_bgcolor = pal_bg, plot_bgcolor = pal_bg,
+    margin    = list(t = 10, b = 70, l = 60, r = 10)
+  )
+```
+
+### Row {height=33%}
+
+```{r monthly-profile}
+#| title: "Monthly Seasonality Profile – Colombo (Mean ± SD)"
+#| padding: 4px
+mp <- colombo_monthly |>
+  group_by(month, month_n) |>
+  summarise(avg = mean(cases), sd = sd(cases), .groups = "drop") |>
+  arrange(month_n)
+
+plot_ly(mp, x = ~month) |>
+  add_bars(y = ~avg,
+           marker = list(color = pal_main, opacity = 0.8),
+           error_y = list(type = "data", array = ~sd, color = "#888"),
+           name = "Mean cases",
+           hovertemplate = "<b>%{x}</b><br>Mean: %{y:.0f}<extra></extra>") |>
+  layout(
+    xaxis = list(title = ""),
+    yaxis = list(title = "Avg Weekly Cases", gridcolor = "#eee"),
+    paper_bgcolor = pal_bg, plot_bgcolor = pal_bg,
+    showlegend = FALSE, margin = list(t=10,b=40,l=60,r=10)
+  )
+```
+
+### Row {height=34%}
+
+```{r monthly-boxplot}
+#| title: "Distribution of Cases by Month – Colombo"
+#| padding: 4px
+colombo |>
+  mutate(month = month(start.date, label = TRUE)) |>
+  plot_ly(x = ~month, y = ~cases, type = "box",
+          marker    = list(color = pal_main, size = 3),
+          line      = list(color = pal_main),
+          fillcolor = "rgba(192,57,43,0.25)",
+          hovertemplate = "<b>%{x}</b><br>%{y:,}<extra></extra>") |>
+  layout(
+    xaxis = list(title = ""),
+    yaxis = list(title = "Weekly Cases", gridcolor = "#eee"),
+    showlegend = FALSE,
+    paper_bgcolor = pal_bg, plot_bgcolor = pal_bg,
+    margin = list(t=10,b=40,l=60,r=10)
+  )
+```
+
+## Column {width=50%}
+
+### Row {height=45%}
+
+```{r stl-plot}
+#| title: "STL Decomposition – Colombo"
+#| padding: 4px
+components <- c("Observed","Trend","Seasonal","Remainder")
+colors_stl <- c(Observed="#95A5A6", Trend=pal_main,
+                Seasonal=pal_mid,   Remainder=pal_warm)
+
+stl_long <- colombo_stl_df |>
+  pivot_longer(-date, names_to = "Component", values_to = "value") |>
+  mutate(Component = factor(Component, levels = components))
+
+subplot_list <- lapply(components, function(comp) {
+  d <- filter(stl_long, Component == comp)
+  plot_ly(d, x = ~date, y = ~value,
+          type = "scatter", mode = "lines",
+          line = list(color = colors_stl[comp], width = 1.2),
+          name = comp, showlegend = FALSE,
+          hovertemplate = paste0("<b>",comp,"</b><br>%{x|%b %Y}: %{y:.1f}<extra></extra>")) |>
+    layout(yaxis = list(title = comp, gridcolor = "#eee", titlefont = list(size = 10)))
+})
+
+subplot(subplot_list, nrows = 4, shareX = TRUE, titleX = FALSE) |>
+  layout(
+    xaxis = list(title = "", gridcolor = "#eee"),
+    paper_bgcolor = pal_bg, plot_bgcolor = pal_bg,
+    margin = list(t=10,b=40,l=80,r=10)
+  )
+```
+
+### Row {height=30%}
+
+```{r rt-plot}
+#| title: "Estimated Rt – National"
+#| padding: 4px
+if (!is.null(rt_result)) {
+  plot_ly(rt_result, x = ~date) |>
+    add_ribbons(ymin = ~Rt_lo, ymax = ~Rt_hi,
+                fillcolor = "rgba(46,134,193,0.20)",
+                line = list(color = "transparent"), name = "95% CI") |>
+    add_lines(y = ~Rt,
+              line = list(color = pal_mid, width = 1.5),
+              name = "Rt",
+              hovertemplate = "<b>%{x|%b %Y}</b><br>Rt: %{y:.2f}<extra></extra>") |>
+    add_segments(x = min(rt_result$date), xend = max(rt_result$date),
+                 y = 1, yend = 1,
+                 line = list(color = pal_main, width = 1.2, dash = "dash"),
+                 showlegend = FALSE) |>
+    layout(
+      xaxis = list(title = "", gridcolor = "#eee"),
+      yaxis = list(title = "Rt", gridcolor = "#eee", zeroline = FALSE),
+      legend = list(orientation = "h", y = -0.18),
+      hovermode = "x unified",
+      paper_bgcolor = pal_bg, plot_bgcolor = pal_bg,
+      margin = list(t=10,b=60,l=60,r=10)
+    )
+} else {
+  cat("Rt estimation unavailable for this dataset.")
+}
+```
+
+### Row {height=25%}
+
+```{r yoy-chart}
+#| title: "Year-over-Year % Change – National Annual Cases"
+#| padding: 4px
+yoy |>
+  plot_ly(x = ~year, y = ~pct_change, type = "bar",
+          marker = list(color = ifelse(yoy$pct_change >= 0, pal_main, pal_green)),
+          hovertemplate = "<b>%{x}</b><br>%{y:+.1f}%<extra></extra>") |>
+  add_segments(x = ~min(year)-0.5, xend = ~max(year)+0.5,
+               y = 0, yend = 0,
+               line = list(color = "#333", width = 1, dash = "dot"),
+               showlegend = FALSE) |>
+  layout(
+    xaxis = list(title = "", dtick = 1, tickangle = -45, gridcolor = "#eee"),
+    yaxis = list(title = "YoY % Change", gridcolor = "#eee", ticksuffix = "%"),
+    paper_bgcolor = pal_bg, plot_bgcolor = pal_bg,
+    margin = list(t=10,b=60,l=70,r=10)
+  )
+```
+
+# 🗺️ District Analysis
+
+## Column {width=55%}
+
+### Row {height=40%}
+
+```{r district-heatmap}
+#| title: "District × Year Heatmap (Top 14 Districts)"
+#| padding: 4px
+
+# FIX: explicitly select only year columns by name (not [,-1] which is
+# positional and unreliable after pivot_wider). Also cast x to category.
+heat_d_wide <- ann_dist |>
+  filter(district %in% top14) |>
+  mutate(district = factor(district, levels = rev(top14))) |>
+  pivot_wider(names_from = year, values_from = cases, values_fill = 0) |>
+  arrange(district)
+
+yr_cols_hm <- sort(setdiff(names(heat_d_wide), "district"))
+hm         <- as.matrix(heat_d_wide[, yr_cols_hm])
+rownames(hm) <- as.character(heat_d_wide$district)
+
+plot_ly(
+  x = yr_cols_hm, y = rownames(hm), z = hm,
+  type       = "heatmap",
+  colorscale = list(c(0,"#EBF5FB"), c(0.4,"#5DADE2"),
+                    c(0.75,"#E74C3C"), c(1,"#641E16")),
+  hovertemplate = "<b>%{y}</b> – %{x}<br>Cases: %{z:,}<extra></extra>",
+  colorbar   = list(title = "Cases", len = 0.85, thickness = 14)
+) |>
+  layout(
+    xaxis = list(title = "Year", tickangle = -45,
+                 type = "category", tickfont = list(size = 10)),
+    yaxis = list(title = "", tickfont = list(size = 10)),
+    paper_bgcolor = pal_bg, plot_bgcolor = pal_bg,
+    margin = list(t = 10, b = 65, l = 130, r = 70)
+  ) |>
+  config(displayModeBar = FALSE)
+```
+
+### Row {height=30%}
+
+```{r top8-lines}
+#| title: "Top-8 District Annual Trends"
+#| padding: 4px
+
+# FIX: loop with explicit per-district colour instead of relying on
+# plotly's automatic colour-by-factor assignment, which can silently
+# produce empty traces when factor levels and data order disagree.
+dist_pal <- c("#C0392B","#2E86C1","#1ABC9C","#E67E22",
+              "#8E44AD","#27AE60","#F39C12","#17202A")
+
+top8_annual <- ann_dist |> filter(district %in% top8)
+
+fig_t8 <- plot_ly()
+for (i in seq_along(top8)) {
+  d_i <- filter(top8_annual, district == top8[i])
+  fig_t8 <- fig_t8 |>
+    add_trace(
+      data = d_i,
+      x = ~year, y = ~cases,
+      type = "scatter", mode = "lines+markers",
+      name   = top8[i],
+      line   = list(color = dist_pal[i], width = 2),
+      marker = list(color = dist_pal[i], size  = 6),
+      hovertemplate = paste0("<b>", top8[i], "</b><br>%{x}: %{y:,}<extra></extra>")
+    )
+}
+
+fig_t8 |>
+  layout(
+    xaxis     = list(title = "Year", dtick = 1, tickangle = -45,
+                     gridcolor = "#eee", type = "linear"),
+    yaxis     = list(title = "Annual Cases", gridcolor = "#eee",
+                     tickformat = ",", autorange = TRUE),
+    legend    = list(orientation = "h", y = -0.28, font = list(size = 10)),
+    hovermode = "x unified",
+    paper_bgcolor = pal_bg, plot_bgcolor = pal_bg,
+    margin    = list(t = 10, b = 90, l = 70, r = 10)
+  ) |>
+  config(displayModeBar = FALSE)
+```
+
+### Row {height=30%}
+
+```{r sparklines}
+#| title: "Per-District Weekly Sparklines (Top 8)"
+#| padding: 4px
+spark_data <- all_data |>
+  filter(district %in% top8) |>
+  arrange(district, start.date)
+
+fig_sp <- plot_ly()
+n_sp   <- length(top8)
+
+spark_nested <- spark_data |>
+  group_by(district) |>
+  group_split()
+
+for (i in seq_along(top8)) {
+  d      <- spark_nested[[match(top8[i], map_chr(spark_nested, ~unique(.x$district)))]]
+  yshift <- (n_sp - i) * 1.15
+  ynorm  <- d$cases / max(d$cases, na.rm = TRUE)
+  fig_sp <- fig_sp |>
+    add_lines(x = d$start.date, y = ynorm + yshift,
+              name = top8[i], showlegend = FALSE,
+              line = list(color = pal_main, width = 0.9),
+              fill = "tozeroy", fillcolor = "rgba(192,57,43,0.10)",
+              hovertemplate = paste0("<b>", top8[i], "</b><br>%{x|%b %Y}<extra></extra>")) |>
+    add_annotations(x = min(d$start.date), y = yshift + 0.55,
+                    text = paste0("<b>", top8[i], "</b>"),
+                    showarrow = FALSE, xanchor = "left",
+                    font = list(size = 9, color = "#333"))
+}
+fig_sp |>
+  layout(
+    xaxis = list(title = "", showgrid = FALSE),
+    yaxis = list(title = "", showticklabels = FALSE, showgrid = FALSE),
+    paper_bgcolor = pal_bg, plot_bgcolor = pal_bg,
+    margin = list(t=10,b=30,l=10,r=10)
+  )
+```
+
+## Column {width=45%}
+
+### Row {height=30%}
+
+```{r burden-pie}
+#| title: "Burden Share – Top Districts vs Rest"
+#| padding: 4px
+pie_df <- total_dist |>
+  mutate(label = ifelse(row_number() <= 8, district, "All Others")) |>
+  group_by(label) |>
+  summarise(total = sum(total), .groups = "drop") |>
+  arrange(desc(total))
+
+plot_ly(pie_df, labels=~label, values=~total, type="pie",
+        textposition="inside", textinfo="percent",
+        hovertemplate="<b>%{label}</b><br>%{value:,} cases (%{percent})<extra></extra>",
+        marker=list(colors=c("#C0392B","#E74C3C","#E67E22","#F39C12",
+                              "#2E86C1","#1ABC9C","#8E44AD","#27AE60","#BDC3C7"))) |>
+  layout(
+    showlegend = TRUE,
+    legend     = list(font=list(size=9), orientation="v", x=1.02),
+    paper_bgcolor = pal_bg,
+    margin = list(t=10,b=10,l=10,r=120)
+  )
+```
+
+### Row {height=70%}
+
+```{r leaflet-map}
+#| title: "District Severity Map by Year"
+#| padding: 4px
+all_years <- sort(unique(leaf_data$year))
+
+make_pal <- function(values) {
+  colorNumeric(
+    palette  = c("#FEF9E7","#F9E79F","#E74C3C","#641E16"),
+    domain   = values,
+    na.color = "transparent"
+  )
+}
+
+m <- leaflet(options = leafletOptions(zoomControl = TRUE)) |>
+  addProviderTiles(providers$CartoDB.Positron,
+                   options = tileOptions(opacity = 0.85)) |>
+  setView(lng = 80.7, lat = 7.9, zoom = 7)
+
+for (yr in all_years) {
+  yr_data <- filter(leaf_data, year == yr)
+  pal_yr  <- make_pal(yr_data$cases)
+  m <- m |>
+    addCircleMarkers(
+      data        = yr_data,
+      lng         = ~lon, lat = ~lat,
+      radius      = ~scales::rescale(cases, to = c(4, 28)),
+      fillColor   = ~pal_yr(cases),
+      fillOpacity = 0.80,
+      color       = "#fff", weight = 1.2,
+      popup = ~paste0(
+        "<div style='font-family:sans-serif;min-width:140px'>",
+        "<b style='font-size:13px'>", district, "</b><br>",
+        "<span style='color:#888'>Year: </span><b>",  year,  "</b><br>",
+        "<span style='color:#888'>Cases: </span><b>",
+        format(cases, big.mark=","), "</b></div>"
+      ),
+      label = ~paste0(district," (",year,"): ",format(cases,big.mark=",")),
+      group = as.character(yr)
+    )
+}
+
+m |>
+  addLayersControl(
+    baseGroups = as.character(all_years),
+    options    = layersControlOptions(collapsed = FALSE),
+    position   = "topright"
+  ) |>
+  addLegend(
+    position = "bottomright",
+    colors   = c("#FEF9E7","#F9E79F","#E74C3C","#641E16"),
+    labels   = c("Low","Moderate","High","Very High"),
+    title    = "Case Severity", opacity = 0.85
+  ) |>
+  htmlwidgets::onRender(sprintf("
+    function(el, x) {
+      var allYears = [%s];
+      var defaultYear = allYears[allYears.length - 1].toString();
+      var radios = document.querySelectorAll('.leaflet-control-layers-base input');
+      radios.forEach(function(r) {
+        if (r.closest('label').textContent.trim() === defaultYear) r.click();
+      });
+    }
+  ", paste(all_years, collapse=",")))
+```
+
+# 🔎 Data Explorer
+
+## Column {width=30%}
+
+### Row {height=50%}
+
+```{r about-data}
+#| title: "About This Data"
+#| padding: 8px
+cat(
+  "Full weekly dengue case dataset across all districts and years.\n\n",
+  "Rows:       ", format(nrow(all_data), big.mark=","), "\n",
+  "Districts:  ", n_distinct(all_data$district), "\n",
+  "Date range: ", format(min(all_data$start.date), "%d %b %Y"),
+  " to ", format(max(all_data$start.date), "%d %b %Y"), "\n\n",
+  "Use the search box and column filters to explore records.\n",
+  "Use the district/year summary below for aggregate totals.",
+  sep = ""
+)
+```
+
+### Row {height=50%}
+
+```{r dist-summary-table}
+#| title: "District Summary Statistics"
+#| padding: 4px
+dist_summary |>
+  mutate(peak_week = format(peak_week, "%d %b %Y")) |>
+  DT::datatable(
+    options  = list(pageLength = 8, scrollX = TRUE, dom = "tip"),
+    rownames = FALSE, class = "compact stripe",
+    colnames = c("District","Mean/Wk","Median/Wk","Peak Cases","Peak Week","Total")
+  ) |>
+  DT::formatRound(c("mean_weekly","median_weekly"), digits = 1) |>
+  DT::formatCurrency(c("peak_cases","total"), currency = "", digits = 0)
+```
+
+## Column {width=70%}
+
+### Row {height=55%}
+
+```{r weekly-records}
+#| title: "Weekly Case Records – All Districts"
+#| padding: 4px
+explorer_df <- all_data |>
+  transmute(Date = start.date, District = district, Cases = cases) |>
+  arrange(desc(Date), District)
+
+DT::datatable(
+  explorer_df, filter = "top",
+  options  = list(pageLength = 15, order = list(list(0,"desc")),
+                  dom = "Bfrtip", buttons = list("copy","csv","excel"),
+                  scrollX = TRUE),
+  rownames = FALSE, class = "compact stripe"
+) |>
+  DT::formatDate(1, method = "toLocaleDateString") |>
+  DT::formatRound(3, digits = 0)
+```
+
+### Row {height=45%}
+
+```{r dist-year-summary}
+#| title: "District × Year Summary Table"
+#| padding: 4px
+dy_wide <- ann_dist |>
+  pivot_wider(names_from = year, values_from = cases, values_fill = 0) |>
+  left_join(total_dist, by = "district") |>
+  arrange(desc(total)) |>
+  rename(District = district, Total = total)
+
+year_cols <- setdiff(names(dy_wide), c("District","Total"))
+
+DT::datatable(
+  dy_wide,
+  options  = list(pageLength = 10, dom = "Bfrtip",
+                  buttons = list("copy","csv","excel"), scrollX = TRUE),
+  rownames = FALSE, class = "compact stripe"
+) |>
+  DT::formatRound(c(year_cols,"Total"), digits = 0)
+```
+
+# 🔮 Forecasting
+
+## Column {width=60%}
+
+### Row {height=60%}
+
+```{r arima-forecast}
+#| title: "ARIMA Forecast – Next 52 Weeks (National)"
+#| padding: 4px
+plot_ly() |>
+  add_ribbons(data = fc_df, x = ~date, ymin = ~lo95, ymax = ~hi95,
+              fillcolor = "rgba(46,134,193,0.15)",
+              line = list(color = "transparent"), name = "95% CI") |>
+  add_ribbons(data = fc_df, x = ~date, ymin = ~lo80, ymax = ~hi80,
+              fillcolor = "rgba(46,134,193,0.30)",
+              line = list(color = "transparent"), name = "80% CI") |>
+  add_lines(data = natl_weekly, x = ~start.date, y = ~cases,
+            line = list(color = pal_main, width = 1), name = "Observed") |>
+  add_lines(data = fc_df, x = ~date, y = ~mean,
+            line = list(color = pal_mid, width = 2, dash = "dot"),
+            name = "Forecast") |>
+  layout(
+    xaxis = list(title = "", gridcolor = "#eee"),
+    yaxis = list(title = "Weekly Cases", gridcolor = "#eee", tickformat = ","),
+    legend = list(orientation = "h", y = -0.12),
+    hovermode = "x unified",
+    paper_bgcolor = pal_bg, plot_bgcolor = pal_bg,
+    margin = list(t=10,b=60,l=70,r=10)
+  )
+```
+
+### Row {height=40%}
+
+```{r acf-plot}
+#| title: "Autocorrelation Function (ACF) – National Weekly Cases"
+#| padding: 4px
+acf_df |> filter(lag > 0) |>
+  plot_ly() |>
+  add_segments(x = ~lag, xend = ~lag, y = 0, yend = ~acf,
+               line = list(color = pal_mid, width = 1.5),
+               hovertemplate = "Lag %{x} weeks<br>ACF: %{y:.3f}<extra></extra>") |>
+  add_ribbons(x = c(0,104), ymin = -ci_acf, ymax = ci_acf,
+              fillcolor = "rgba(26,188,156,0.15)",
+              line = list(color = "transparent"), name = "95% CI band") |>
+  add_segments(x = 0, xend = 104, y = 0, yend = 0,
+               line = list(color = "#999", width = 0.8), showlegend = FALSE) |>
+  add_annotations(x = 52, y = max(acf_df$acf[acf_df$lag==52]),
+                  text = "Lag 52<br>(annual)", showarrow = TRUE,
+                  arrowhead = 2, ax = 30, ay = -30,
+                  font = list(size = 9, color = pal_main)) |>
+  layout(
+    xaxis = list(title = "Lag (weeks)", dtick = 13, gridcolor = "#eee"),
+    yaxis = list(title = "ACF", gridcolor = "#eee"),
+    showlegend = FALSE,
+    paper_bgcolor = pal_bg, plot_bgcolor = pal_bg,
+    margin = list(t=10,b=50,l=60,r=10)
+  )
+```
+
+## Column {width=40%}
+
+### Row {height=35%}
+
+```{r arima-key-weeks}
+#| title: "ARIMA Model – Key Forecast Weeks"
+#| padding: 8px
+fc_tbl <- fc_df |>
+  slice(c(1,4,8,13,26,39,52)) |>
+  mutate(across(c(mean,lo80,hi80,lo95,hi95), round)) |>
+  select(Date=date, Forecast=mean,
+         `80% Lo`=lo80, `80% Hi`=hi80,
+         `95% Lo`=lo95, `95% Hi`=hi95)
+
+DT::datatable(fc_tbl,
+              options = list(dom="t", pageLength=8, scrollX=TRUE),
+              rownames = FALSE, class = "compact stripe") |>
+  DT::formatCurrency(2:6, currency="", digits=0)
+```
+
+### Row {height=65%}
+
+```{r forecast-table-full}
+#| title: "Full 52-Week Forecast Table"
+#| padding: 4px
+fc_df |>
+  mutate(across(c(mean,lo80,hi80,lo95,hi95), round),
+         date = format(date, "%d %b %Y")) |>
+  select(Date=date, Forecast=mean,
+         `80% Lo`=lo80, `80% Hi`=hi80,
+         `95% Lo`=lo95, `95% Hi`=hi95) |>
+  DT::datatable(options = list(pageLength=10, scrollX=TRUE, dom="tip"),
+                rownames = FALSE, class = "compact stripe") |>
+  DT::formatCurrency(2:6, currency="", digits=0)
+```
